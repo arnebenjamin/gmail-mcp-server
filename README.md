@@ -162,6 +162,7 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 | `ADMIN_PASSWORD` | Password for the setup page |
 | `SERVER_URL` | Your Railway app URL (e.g., `https://your-app.railway.app`) |
 | `PORT` | `3000` |
+| `LOG_LEVEL` | Optional. `info` by default. Use `warn`, `error`, or `silent` for less logging, or `debug` for more |
 
 3. Generate a domain in Railway (Service → Settings → Networking → Generate Domain)
 4. Update `SERVER_URL` with the generated domain
@@ -189,6 +190,7 @@ docker run -p 3000:3000 \
   -e ENCRYPTION_KEY=your-random-string \
   -e ADMIN_PASSWORD=your-password \
   -e SERVER_URL=https://your-domain.com \
+  -e LOG_LEVEL=info \
   gmail-mcp-server
 ```
 

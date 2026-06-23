@@ -16,11 +16,25 @@ const SERVER_URL = process.env.SERVER_URL || `http://localhost:${PORT}`;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID!;
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET!;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD!;
+const LOG_LEVEL = (process.env.LOG_LEVEL || "info").toLowerCase();
 const SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/gmail.modify",
   "https://www.googleapis.com/auth/userinfo.email",
 ];
+
+const LOG_LEVELS = {
+  silent: 0,
+  error: 1,
+  warn: 2,
+  info: 3,
+  debug: 4,
+} as const;
+
+type LogLevel = keyof typeof LOG_LEVELS;
+const activeLogLevel: LogLevel = isLogLevel(LOG_LEVEL)
+  ? LOG_LEVEL
+  : "info";
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -39,6 +53,73 @@ const reviewedDrafts = new Map<
 >();
 
 const DRAFT_REVIEW_TOKEN_TTL_MS = 30 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+function isLogLevel(value: string): value is LogLevel {
+  return value in LOG_LEVELS;
+}
+
+function shouldLog(level: Exclude<LogLevel, "silent">): boolean {
+  return LOG_LEVELS[activeLogLevel] >= LOG_LEVELS[level];
+}
+
+function log(
+  level: Exclude<LogLevel, "silent">,
+  message: string,
+  meta?: Record<string, unknown>
+): void {
+  if (!shouldLog(level)) return;
+
+  const suffix = meta ? ` ${JSON.stringify(meta)}` : "";
+  const line = `[${new Date().toISOString()}] [${level}] ${message}${suffix}`;
+
+  if (level === "error") {
+    console.error(line);
+  } else if (level === "warn") {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+function getMcpRequestSummary(body: unknown): Record<string, unknown> {
+  if (!body || typeof body !== "object") {
+    return {};
+  }
+
+  const request = body as {
+    id?: unknown;
+    method?: unknown;
+    params?: { name?: unknown };
+  };
+
+  const summary: Record<string, unknown> = {};
+  if (request.id !== undefined) summary.id = request.id;
+  if (typeof request.method === "string") summary.method = request.method;
+  if (typeof request.params?.name === "string") {
+    summary.tool = request.params.name;
+  }
+
+  return summary;
+}
+
+process.on("uncaughtException", (err) => {
+  log("error", "Uncaught exception", {
+    message: err.message,
+    stack: err.stack,
+  });
+});
+
+process.on("unhandledRejection", (reason) => {
+  const err = reason instanceof Error ? reason : undefined;
+  log("error", "Unhandled promise rejection", {
+    message: err?.message ?? String(reason),
+    stack: err?.stack,
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Gmail service factory — exchanges stored refresh token for access token
@@ -1134,6 +1215,41 @@ function createMcpServer(): McpServer {
 const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const startedAt = Date.now();
+  const requestId = randomBytes(6).toString("hex");
+
+  res.locals.requestId = requestId;
+
+  log("info", "HTTP request started", {
+    requestId,
+    method: req.method,
+    path: req.originalUrl,
+  });
+
+  res.on("finish", () => {
+    log("info", "HTTP request completed", {
+      requestId,
+      method: req.method,
+      path: req.originalUrl,
+      statusCode: res.statusCode,
+      durationMs: Date.now() - startedAt,
+    });
+  });
+
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      log("warn", "HTTP request closed before response completed", {
+        requestId,
+        method: req.method,
+        path: req.originalUrl,
+        durationMs: Date.now() - startedAt,
+      });
+    }
+  });
+
+  next();
+});
 
 // ---------------------------------------------------------------------------
 // Admin auth middleware for /setup routes
@@ -1312,7 +1428,10 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
       `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`Successfully connected ${email}`)}`
     );
   } catch (err: any) {
-    console.error("[oauth/callback] Error:", err);
+    log("error", "OAuth callback failed", {
+      message: err.message,
+      stack: err.stack,
+    });
     res.redirect(
       `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`Error: ${err.message}`)}`
     );
@@ -1335,6 +1454,12 @@ app.get("/health", (_req, res) => {
 // ---------------------------------------------------------------------------
 
 app.post("/mcp", async (req: Request, res: Response) => {
+  const mcpSummary = getMcpRequestSummary(req.body);
+  log("info", "MCP request received", {
+    requestId: res.locals.requestId,
+    ...mcpSummary,
+  });
+
   try {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless — no session tracking
@@ -1342,16 +1467,33 @@ app.post("/mcp", async (req: Request, res: Response) => {
 
     const mcpServer = createMcpServer();
     await mcpServer.connect(transport);
+    log("debug", "MCP transport connected", {
+      requestId: res.locals.requestId,
+      ...mcpSummary,
+    });
 
     await transport.handleRequest(req, res, req.body);
+    log("debug", "MCP request handed to transport", {
+      requestId: res.locals.requestId,
+      ...mcpSummary,
+    });
 
     // Clean up after response is sent
     res.on("close", () => {
+      log("debug", "MCP request cleanup", {
+        requestId: res.locals.requestId,
+        ...mcpSummary,
+      });
       mcpServer.close().catch(() => {});
       transport.close().catch(() => {});
     });
   } catch (err: any) {
-    console.error("[mcp] Error handling request:", err);
+    log("error", "MCP request failed", {
+      requestId: res.locals.requestId,
+      message: err.message,
+      stack: err.stack,
+      ...mcpSummary,
+    });
     if (!res.headersSent) {
       res.status(500).json({
         jsonrpc: "2.0",
@@ -1383,9 +1525,13 @@ app.delete("/mcp", async (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 
 app.listen(PORT, () => {
-  console.log(`Gmail MCP server listening on port ${PORT}`);
-  console.log(`  MCP endpoint:  ${SERVER_URL}/mcp`);
-  console.log(`  Setup page:    ${SERVER_URL}/setup`);
-  console.log(`  Health check:  ${SERVER_URL}/health`);
-  console.log(`  Accounts:      ${tokenStore.size}`);
+  log("info", "Gmail MCP server started", {
+    port: PORT,
+    serverUrl: SERVER_URL,
+    mcpEndpoint: `${SERVER_URL}/mcp`,
+    setupPage: `${SERVER_URL}/setup`,
+    healthCheck: `${SERVER_URL}/health`,
+    accounts: tokenStore.size,
+    logLevel: activeLogLevel,
+  });
 });
