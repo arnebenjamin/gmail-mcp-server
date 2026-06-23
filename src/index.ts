@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { randomBytes } from "crypto";
 import { google } from "googleapis";
 import { z } from "zod";
 import { GmailService } from "./gmail-service.js";
@@ -26,6 +27,18 @@ const SCOPES = [
 // ---------------------------------------------------------------------------
 
 const tokenStore = new TokenStore();
+const reviewedDrafts = new Map<
+  string,
+  {
+    account: string;
+    draftId: string;
+    messageId: string;
+    threadId: string;
+    createdAt: number;
+  }
+>();
+
+const DRAFT_REVIEW_TOKEN_TTL_MS = 30 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Gmail service factory — exchanges stored refresh token for access token
@@ -75,6 +88,49 @@ function resolveAccounts(account: string): string[] {
     );
   }
   return [account];
+}
+
+function createDraftReviewToken(
+  account: string,
+  draftId: string,
+  messageId: string,
+  threadId: string
+): string {
+  const token = randomBytes(24).toString("base64url");
+  reviewedDrafts.set(token, {
+    account,
+    draftId,
+    messageId,
+    threadId,
+    createdAt: Date.now(),
+  });
+  return token;
+}
+
+function verifyDraftReviewToken(
+  account: string,
+  draftId: string,
+  reviewToken: string
+): void {
+  const reviewed = reviewedDrafts.get(reviewToken);
+  if (!reviewed) {
+    throw new Error(
+      "Refusing to send draft. The draft must be returned to the user first with get_draft, create_draft, or update_draft, then sent with that review_token."
+    );
+  }
+
+  if (Date.now() - reviewed.createdAt > DRAFT_REVIEW_TOKEN_TTL_MS) {
+    reviewedDrafts.delete(reviewToken);
+    throw new Error(
+      "Refusing to send draft. The review token expired; call get_draft again and ask the user to confirm the returned draft."
+    );
+  }
+
+  if (reviewed.account !== account || reviewed.draftId !== draftId) {
+    throw new Error(
+      "Refusing to send draft. The review token does not match this account and draft_id."
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +220,265 @@ function createMcpServer(): McpServer {
     }
   );
 
+  // ---- list_spam_emails ----
+  server.tool(
+    "list_spam_emails",
+    "List emails currently in Gmail Spam. This is equivalent to list_emails with a spam query, but is faster and safer for spam review workflows. Use account='all' to scan all connected accounts.",
+    {
+      account: z
+        .string()
+        .describe(
+          "Email address of the account to search, or 'all' for every connected account"
+        ),
+      query: z
+        .string()
+        .optional()
+        .describe(
+          "Optional additional Gmail search query to apply within Spam (e.g. 'from:user@example.com', 'newer_than:30d')"
+        ),
+      max_results: z
+        .number()
+        .min(1)
+        .max(100)
+        .default(20)
+        .describe("Maximum number of spam emails to return per account (1-100)"),
+    },
+    async ({ account, query, max_results }) => {
+      const accounts = resolveAccounts(account);
+      const allResults: Array<{ account: string; emails: any[] }> = [];
+
+      for (const email of accounts) {
+        try {
+          const gmail = await getGmailServiceForAccount(email);
+          const emails = await gmail.listSpamEmails(query, max_results);
+          allResults.push({ account: email, emails });
+        } catch {
+          allResults.push({ account: email, emails: [] });
+        }
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                total: allResults.reduce((n, r) => n + r.emails.length, 0),
+                query: query ? `in:spam (${query})` : "in:spam",
+                results: allResults,
+                hint: "Review these messages. If any are not spam, use move_email with destination='inbox'.",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- list_threads ----
+  server.tool(
+    "list_threads",
+    "List Gmail threads. Supports Gmail search syntax and account='all'. Use get_thread to fetch messages for a returned thread.",
+    {
+      account: z
+        .string()
+        .describe(
+          "Email address of the account to search, or 'all' for every connected account"
+        ),
+      query: z
+        .string()
+        .optional()
+        .describe("Optional Gmail search query to match threads"),
+      max_results: z
+        .number()
+        .min(1)
+        .max(100)
+        .default(20)
+        .describe("Maximum number of threads to return per account (1-100)"),
+      include_spam_trash: z
+        .boolean()
+        .default(false)
+        .describe("Whether to include Spam and Trash threads in results"),
+      label_ids: z
+        .array(z.string())
+        .optional()
+        .describe("Optional Gmail label IDs to require, e.g. INBOX, SPAM, TRASH"),
+    },
+    async ({ account, query, max_results, include_spam_trash, label_ids }) => {
+      const accounts = resolveAccounts(account);
+      const results: Array<{ account: string; threads: any }> = [];
+
+      for (const email of accounts) {
+        const gmail = await getGmailServiceForAccount(email);
+        const threads = await gmail.listThreads(
+          query,
+          max_results,
+          include_spam_trash,
+          label_ids
+        );
+        results.push({ account: email, threads });
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ results }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- get_thread ----
+  server.tool(
+    "get_thread",
+    "Get a Gmail thread with full message details for each email in the conversation.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this thread belongs to"),
+      thread_id: z.string().describe("The Gmail thread ID"),
+    },
+    async ({ account, thread_id }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const thread = await gmail.getThread(thread_id);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ account, ...thread }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- modify_thread ----
+  server.tool(
+    "modify_thread",
+    "Modify labels on every current message in a Gmail thread. Label names or IDs are accepted. Labels in add_labels are created if needed.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this thread belongs to"),
+      thread_id: z.string().describe("The Gmail thread ID"),
+      add_labels: z
+        .array(z.string())
+        .default([])
+        .describe("Label names or IDs to add to the thread"),
+      remove_labels: z
+        .array(z.string())
+        .default([])
+        .describe("Existing label names or IDs to remove from the thread"),
+    },
+    async ({ account, thread_id, add_labels, remove_labels }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const thread = await gmail.modifyThread(
+        thread_id,
+        add_labels,
+        remove_labels
+      );
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                account,
+                success: true,
+                thread,
+                message: `Thread ${thread_id} labels updated.`,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- trash_thread ----
+  server.tool(
+    "trash_thread",
+    "Move a Gmail thread to Trash. This moves all messages in the thread to Trash and is reversible with untrash_thread. You MUST ask the user for explicit confirmation before calling it.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this thread belongs to"),
+      thread_id: z.string().describe("The Gmail thread ID to move to Trash"),
+      confirmation_text: z
+        .string()
+        .describe(
+          "Safety confirmation. Must be exactly TRASH THREAD followed by a space and the thread_id, for example: TRASH THREAD 18c123abc456"
+        ),
+    },
+    async ({ account, thread_id, confirmation_text }) => {
+      const expectedConfirmation = `TRASH THREAD ${thread_id}`;
+      if (confirmation_text !== expectedConfirmation) {
+        throw new Error(
+          `Refusing to trash thread. Ask the user to confirm with exactly: ${expectedConfirmation}`
+        );
+      }
+
+      const gmail = await getGmailServiceForAccount(account);
+      const thread = await gmail.trashThread(thread_id);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                account,
+                success: true,
+                thread,
+                message: `Thread ${thread_id} moved to Trash.`,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- untrash_thread ----
+  server.tool(
+    "untrash_thread",
+    "Remove a Gmail thread from Trash. This restores all messages in the thread from Trash.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this thread belongs to"),
+      thread_id: z.string().describe("The Gmail thread ID to restore"),
+    },
+    async ({ account, thread_id }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const thread = await gmail.untrashThread(thread_id);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                account,
+                success: true,
+                thread,
+                message: `Thread ${thread_id} removed from Trash.`,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
   // ---- get_email ----
   server.tool(
     "get_email",
@@ -209,6 +524,484 @@ function createMcpServer(): McpServer {
               account,
               ...result,
               message: `Email ${message_id} archived successfully.`,
+            }),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- delete_email ----
+  server.tool(
+    "delete_email",
+    "Move an email to Gmail Trash. This is destructive enough that you MUST ask the user for explicit confirmation before calling it. Require confirmation_text to be exactly 'DELETE <message_id>'. This does not permanently delete the email.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this message belongs to"),
+      message_id: z.string().describe("The Gmail message ID to move to Trash"),
+      confirmation_text: z
+        .string()
+        .describe(
+          "Safety confirmation. Must be exactly DELETE followed by a space and the message_id, for example: DELETE 18c123abc456"
+        ),
+    },
+    async ({ account, message_id, confirmation_text }) => {
+      const expectedConfirmation = `DELETE ${message_id}`;
+      if (confirmation_text !== expectedConfirmation) {
+        throw new Error(
+          `Refusing to delete email. Ask the user to confirm with exactly: ${expectedConfirmation}`
+        );
+      }
+
+      const gmail = await getGmailServiceForAccount(account);
+      const result = await gmail.deleteEmail(message_id);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({
+              account,
+              ...result,
+              message: `Email ${message_id} moved to Trash. It was not permanently deleted.`,
+            }),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- empty_spam ----
+  server.tool(
+    "empty_spam",
+    "Move spam emails to Gmail Trash in batches. This is not permanent deletion. You MUST ask the user for explicit confirmation before calling it. Require confirmation_text to be exactly 'EMPTY SPAM <account>'.",
+    {
+      account: z
+        .string()
+        .describe(
+          "Email address of the account to empty Spam for, or 'all' for every connected account"
+        ),
+      max_results: z
+        .number()
+        .min(1)
+        .max(500)
+        .default(100)
+        .describe("Maximum number of spam emails to move to Trash per account (1-500)"),
+      confirmation_text: z
+        .string()
+        .describe(
+          "Safety confirmation. Must be exactly EMPTY SPAM followed by a space and the account value, for example: EMPTY SPAM user@gmail.com or EMPTY SPAM all"
+        ),
+    },
+    async ({ account, max_results, confirmation_text }) => {
+      const expectedConfirmation = `EMPTY SPAM ${account}`;
+      if (confirmation_text !== expectedConfirmation) {
+        throw new Error(
+          `Refusing to empty Spam. Ask the user to confirm with exactly: ${expectedConfirmation}`
+        );
+      }
+
+      const accounts = resolveAccounts(account);
+      const results: Array<{
+        account: string;
+        success: boolean;
+        processed: number;
+        messageIds: string[];
+      }> = [];
+
+      for (const email of accounts) {
+        const gmail = await getGmailServiceForAccount(email);
+        const result = await gmail.emptySpam(max_results);
+        results.push({ account: email, ...result });
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                success: true,
+                total_processed: results.reduce((n, r) => n + r.processed, 0),
+                max_results_per_account: max_results,
+                message:
+                  "Spam emails moved to Trash. They were not permanently deleted.",
+                results,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- move_email ----
+  server.tool(
+    "move_email",
+    "Move an email between safe Gmail destinations: inbox, spam, or archive. Use destination='inbox' to mark a Spam message as not spam. This tool cannot move email to Trash; use delete_email for that.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this message belongs to"),
+      message_id: z.string().describe("The Gmail message ID to move"),
+      destination: z
+        .enum(["inbox", "spam", "archive"])
+        .describe(
+          "Where to move the email. Use 'inbox' for not-spam, 'spam' to mark as spam, or 'archive' to remove from Inbox/Spam."
+        ),
+    },
+    async ({ account, message_id, destination }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const result = await gmail.moveEmail(message_id, destination);
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({
+              account,
+              message_id,
+              ...result,
+              message: `Email ${message_id} moved to ${destination}.`,
+            }),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- create_draft ----
+  server.tool(
+    "create_draft",
+    "Create a Gmail draft without sending it. Use this when the user wants an email written or prepared, but not sent.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account to create the draft in"),
+      to: z
+        .array(z.string())
+        .min(1)
+        .describe("Recipient email addresses, optionally with display names"),
+      cc: z
+        .array(z.string())
+        .optional()
+        .describe("Optional CC recipient email addresses"),
+      bcc: z
+        .array(z.string())
+        .optional()
+        .describe("Optional BCC recipient email addresses"),
+      subject: z.string().describe("Draft subject"),
+      body: z.string().describe("Draft body"),
+      body_format: z
+        .enum(["text", "html"])
+        .default("text")
+        .describe("Body format. Use 'text' unless HTML is explicitly needed."),
+      thread_id: z
+        .string()
+        .optional()
+        .describe("Optional thread ID to associate the draft with"),
+    },
+    async ({ account, to, cc, bcc, subject, body, body_format, thread_id }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const result = await gmail.createDraft({
+        to,
+        cc,
+        bcc,
+        subject,
+        body,
+        bodyFormat: body_format,
+        threadId: thread_id,
+      });
+      const draft = await gmail.getDraft(result.draftId);
+      const reviewToken = createDraftReviewToken(
+        account,
+        result.draftId,
+        result.messageId,
+        result.threadId
+      );
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                account,
+                ...result,
+                draft,
+                review_token: reviewToken,
+                review_token_expires_in_minutes: 30,
+                message:
+                  "Draft created successfully and returned for review. It has not been sent. To send it exactly as returned, call send_draft with this review_token and confirmation_text.",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- list_drafts ----
+  server.tool(
+    "list_drafts",
+    "List Gmail drafts in the user's mailbox. Use get_draft to fetch full content for a returned draft ID. Supports account='all'.",
+    {
+      account: z
+        .string()
+        .describe(
+          "Email address of the account to list drafts for, or 'all' for every connected account"
+        ),
+      query: z
+        .string()
+        .optional()
+        .describe("Optional Gmail search query to filter drafts"),
+      max_results: z
+        .number()
+        .min(1)
+        .max(100)
+        .default(20)
+        .describe("Maximum number of drafts to return per account (1-100)"),
+      include_spam_trash: z
+        .boolean()
+        .default(false)
+        .describe("Whether to include drafts from Spam and Trash"),
+    },
+    async ({ account, query, max_results, include_spam_trash }) => {
+      const accounts = resolveAccounts(account);
+      const results: Array<{ account: string; drafts: any }> = [];
+
+      for (const email of accounts) {
+        const gmail = await getGmailServiceForAccount(email);
+        const drafts = await gmail.listDrafts(
+          query,
+          max_results,
+          include_spam_trash
+        );
+        results.push({ account: email, drafts });
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ results }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- get_draft ----
+  server.tool(
+    "get_draft",
+    "Get a specific Gmail draft by draft ID, including full message content.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this draft belongs to"),
+      draft_id: z.string().describe("The Gmail draft ID"),
+    },
+    async ({ account, draft_id }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const draft = await gmail.getDraft(draft_id);
+      const reviewToken = createDraftReviewToken(
+        account,
+        draft_id,
+        draft.message?.id ?? "",
+        draft.message?.threadId ?? ""
+      );
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                account,
+                ...draft,
+                review_token: reviewToken,
+                review_token_expires_in_minutes: 30,
+                message:
+                  "Draft returned for review. To send it exactly as returned, call send_draft with this review_token and confirmation_text.",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- update_draft ----
+  server.tool(
+    "update_draft",
+    "Replace a Gmail draft's content. This updates the existing draft and does not send it.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this draft belongs to"),
+      draft_id: z.string().describe("The Gmail draft ID to update"),
+      to: z
+        .array(z.string())
+        .min(1)
+        .describe("Recipient email addresses, optionally with display names"),
+      cc: z
+        .array(z.string())
+        .optional()
+        .describe("Optional CC recipient email addresses"),
+      bcc: z
+        .array(z.string())
+        .optional()
+        .describe("Optional BCC recipient email addresses"),
+      subject: z.string().describe("Draft subject"),
+      body: z.string().describe("Draft body"),
+      body_format: z
+        .enum(["text", "html"])
+        .default("text")
+        .describe("Body format. Use 'text' unless HTML is explicitly needed."),
+      thread_id: z
+        .string()
+        .optional()
+        .describe("Optional thread ID to associate the draft with"),
+    },
+    async ({
+      account,
+      draft_id,
+      to,
+      cc,
+      bcc,
+      subject,
+      body,
+      body_format,
+      thread_id,
+    }) => {
+      const gmail = await getGmailServiceForAccount(account);
+      const result = await gmail.updateDraft(draft_id, {
+        to,
+        cc,
+        bcc,
+        subject,
+        body,
+        bodyFormat: body_format,
+        threadId: thread_id,
+      });
+      const draft = await gmail.getDraft(result.draftId);
+      const reviewToken = createDraftReviewToken(
+        account,
+        result.draftId,
+        result.messageId,
+        result.threadId
+      );
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                account,
+                ...result,
+                draft,
+                review_token: reviewToken,
+                review_token_expires_in_minutes: 30,
+                message:
+                  "Draft updated successfully and returned for review. It has not been sent. To send it exactly as returned, call send_draft with this review_token and confirmation_text.",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- delete_draft ----
+  server.tool(
+    "delete_draft",
+    "Delete a Gmail draft. Gmail permanently deletes drafts instead of moving them to Trash, so you MUST ask the user for explicit confirmation before calling it.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this draft belongs to"),
+      draft_id: z.string().describe("The Gmail draft ID to delete"),
+      confirmation_text: z
+        .string()
+        .describe(
+          "Safety confirmation. Must be exactly DELETE DRAFT followed by a space and the draft_id, for example: DELETE DRAFT r123456"
+        ),
+    },
+    async ({ account, draft_id, confirmation_text }) => {
+      const expectedConfirmation = `DELETE DRAFT ${draft_id}`;
+      if (confirmation_text !== expectedConfirmation) {
+        throw new Error(
+          `Refusing to delete draft. Ask the user to confirm with exactly: ${expectedConfirmation}`
+        );
+      }
+
+      const gmail = await getGmailServiceForAccount(account);
+      const result = await gmail.deleteDraft(draft_id);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({
+              account,
+              draft_id,
+              ...result,
+              message: `Draft ${draft_id} deleted.`,
+            }),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- send_draft ----
+  server.tool(
+    "send_draft",
+    "Send an existing Gmail draft only after the draft has been returned for user review by get_draft, create_draft, or update_draft. You MUST ask the user to confirm that the returned draft should be sent exactly as shown before calling it.",
+    {
+      account: z
+        .string()
+        .describe("Email address of the account this draft belongs to"),
+      draft_id: z.string().describe("The Gmail draft ID to send"),
+      review_token: z
+        .string()
+        .describe(
+          "Review token returned by get_draft, create_draft, or update_draft after the user saw the draft content"
+        ),
+      confirmation_text: z
+        .string()
+        .describe(
+          "Safety confirmation from the user. Must be exactly SEND REVIEWED DRAFT followed by a space and the draft_id, for example: SEND REVIEWED DRAFT r123456"
+        ),
+    },
+    async ({ account, draft_id, review_token, confirmation_text }) => {
+      const expectedConfirmation = `SEND REVIEWED DRAFT ${draft_id}`;
+      if (confirmation_text !== expectedConfirmation) {
+        throw new Error(
+          `Refusing to send draft. Ask the user to confirm with exactly: ${expectedConfirmation}`
+        );
+      }
+      verifyDraftReviewToken(account, draft_id, review_token);
+
+      const gmail = await getGmailServiceForAccount(account);
+      const result = await gmail.sendDraft(draft_id);
+      reviewedDrafts.delete(review_token);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({
+              account,
+              draft_id,
+              ...result,
+              message: `Draft ${draft_id} sent.`,
             }),
           },
         ],

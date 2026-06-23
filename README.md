@@ -2,7 +2,7 @@
 
 ### Multi-Account Gmail for AI Agents & Assistants
 
-An open-source [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives AI agents and assistants full read and write access to Gmail. Connect multiple Gmail accounts, search emails, archive, label, and auto-unsubscribe. All through one server.
+An open-source [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives AI agents and assistants full read and write access to Gmail. Connect multiple Gmail accounts, search emails and threads, review Spam, manage drafts, archive, label, delete to Trash, and auto-unsubscribe. All through one server.
 
 ![Gmail MCP Server Banner](banner.png)
 
@@ -27,6 +27,10 @@ This MCP server fixes that. One server, all your accounts, full read and write a
 | Multiple Gmail accounts | No | **Yes** |
 | Archive emails | No | **Yes** |
 | Apply labels | No | **Yes** |
+| Manage drafts | No | **Yes** |
+| Manage threads | No | **Yes** |
+| Delete emails to Trash | No | **Yes** |
+| Review and empty Spam | No | **Yes** |
 | Auto-unsubscribe | No | **Yes** |
 | Works with OpenClaw | No | **Yes** |
 | Works with Cursor | No | **Yes** |
@@ -47,9 +51,13 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 ## Gmail MCP Server Features
 
 - **Multi-account support.** Connect multiple Gmail accounts and switch between them, or query all at once.
-- **Full read and write access.** Not just reading emails. Archive, label, modify, and unsubscribe.
+- **Full read and write access.** Not just reading emails. Archive, label, draft, delete to Trash, modify, and unsubscribe.
 - **Gmail search syntax.** Use Gmail's query language: `is:unread`, `from:`, `newer_than:7d`, `has:attachment`, and more.
 - **Auto-unsubscribe.** Finds and triggers unsubscribe links automatically. Supports List-Unsubscribe headers, mailto links, and body link scanning.
+- **Draft management.** List, inspect, create, update, delete, and send Gmail drafts with explicit confirmation for sending.
+- **Thread management.** List, inspect, label, trash, and untrash full Gmail conversations.
+- **Guarded deletion.** Move email to Gmail Trash only after an explicit confirmation phrase.
+- **Spam review workflow.** List Spam, move false positives back to Inbox, or batch-move Spam to Trash with confirmation.
 - **Batch operations.** Fetch batches of emails for AI-powered triage and bulk actions.
 - **Secure by design.** OAuth 2.0 authentication, AES-256-GCM encrypted token storage, minimal Gmail scopes.
 - **Deploy anywhere.** Railway, Docker, or your own server.
@@ -58,14 +66,61 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 
 ## Available Tools
 
+### Account
+
 | Tool | Description |
 |---|---|
 | `list_accounts` | List all connected Gmail accounts |
+
+### Search and Reading
+
+| Tool | Description |
+|---|---|
 | `list_emails` | Search and list emails using Gmail query syntax. Supports `account="all"` |
 | `get_email` | Get full email content, headers, and parsed unsubscribe links |
+
+### Threads
+
+| Tool | Description |
+|---|---|
+| `list_threads` | Search and list Gmail threads. Supports `account="all"` |
+| `get_thread` | Get a thread with full message details |
+| `modify_thread` | Add or remove labels on a thread |
+| `trash_thread` | Move a thread and all its messages to Trash after explicit confirmation |
+| `untrash_thread` | Restore a thread and all its messages from Trash |
+
+### Message Actions
+
+| Tool | Description |
+|---|---|
 | `archive_email` | Archive an email by removing it from the inbox |
+| `delete_email` | Move an email to Gmail Trash after explicit confirmation |
+| `move_email` | Move an email to `inbox`, `spam`, or `archive` |
 | `apply_label` | Apply a label to an email. Creates the label if it doesn't exist |
+
+### Drafts
+
+| Tool | Description |
+|---|---|
+| `create_draft` | Create a Gmail draft without sending it |
+| `list_drafts` | List Gmail drafts. Supports `account="all"` |
+| `get_draft` | Get a specific draft by ID |
+| `update_draft` | Replace an existing draft's content without sending |
+| `delete_draft` | Delete a draft after explicit confirmation |
+| `send_draft` | Send an existing draft only after review-token and explicit confirmation |
+
+### Spam and Unsubscribe
+
+| Tool | Description |
+|---|---|
+| `list_spam_emails` | List emails in Spam. Supports optional extra query and `account="all"` |
+| `empty_spam` | Batch-move Spam emails to Trash after explicit confirmation |
 | `unsubscribe_email` | Auto-unsubscribe from mailing lists and newsletters |
+
+### Batch and Triage
+
+| Tool | Description |
+|---|---|
 | `batch_process` | Fetch a batch of emails for triage. Supports `account="all"` |
 
 ---
@@ -204,8 +259,19 @@ Connect as many Gmail accounts as you need. Every tool accepts an `account` para
 **Example prompts you can try:**
 - *"Show me unread emails from the last 2 days across all accounts"*
 - *"Archive all promotional emails in user@gmail.com"*
+- *"Draft a reply to this email but do not send it"*
+- *"Show me this Gmail thread and summarize the conversation"*
+- *"Show me spam emails so I can check for false positives"*
 - *"Unsubscribe from newsletters in all accounts"*
 - *"Find emails with attachments from the last week in work@gmail.com"*
+
+Deletion safety: `delete_email` moves a message to Gmail Trash, not permanent deletion. Before calling it, the agent should ask the user to confirm with `DELETE <message_id>`, and the tool refuses to run unless that exact confirmation is provided.
+
+Spam safety: `list_spam_emails` is a convenience wrapper around Gmail search for `in:spam`. `empty_spam` moves matching Spam messages to Trash in batches, not permanent deletion, and requires confirmation with `EMPTY SPAM <account>`. Use `move_email` with `destination="inbox"` to mark a Spam message as not spam.
+
+Thread safety: thread deletion is intentionally modeled as `trash_thread`, not permanent deletion. `trash_thread` requires confirmation with `TRASH THREAD <thread_id>`, and `untrash_thread` can restore it.
+
+Draft safety: `create_draft`, `get_draft`, and `update_draft` return the draft content plus a 30-minute `review_token`. `send_draft` refuses to send unless that exact draft was returned for review first and the user confirms with `SEND REVIEWED DRAFT <draft_id>`. Gmail permanently deletes drafts, so `delete_draft` requires confirmation with `DELETE DRAFT <draft_id>`.
 
 ---
 
@@ -287,10 +353,13 @@ The `list_emails` and `batch_process` tools accept Gmail's full search syntax:
 
 Want to help make this better? Here are some open ideas:
 
-- [ ] Add `send_email` tool for composing and sending emails
+- [x] Add `create_draft` tool for composing emails without sending them
+- [x] Add full draft management tools
+- [x] Add thread management tools
 - [ ] Add `reply_to_email` tool
 - [ ] Add email attachment download support
-- [ ] Add `delete_email` tool
+- [x] Add `delete_email` tool
+- [x] Add spam review and empty-spam tools
 - [ ] Add `mark_as_read` / `mark_as_unread` tools
 - [ ] Add `remove_label` tool
 - [ ] Add support for Google Workspace accounts

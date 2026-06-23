@@ -34,6 +34,49 @@ export interface UnsubscribeResult {
   detail: string;
 }
 
+export interface CreateDraftInput {
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+  bodyFormat: "text" | "html";
+  threadId?: string;
+}
+
+export interface CreateDraftResult {
+  success: boolean;
+  draftId: string;
+  messageId: string;
+  threadId: string;
+}
+
+export type MoveDestination = "inbox" | "spam" | "archive";
+
+export interface MoveEmailResult {
+  success: boolean;
+  destination: MoveDestination;
+  labelIds: string[];
+}
+
+export interface EmptySpamResult {
+  success: boolean;
+  processed: number;
+  messageIds: string[];
+}
+
+export interface ThreadListResult {
+  threads: gmail_v1.Schema$Thread[];
+  resultSizeEstimate: number;
+  nextPageToken?: string;
+}
+
+export interface DraftListResult {
+  drafts: gmail_v1.Schema$Draft[];
+  resultSizeEstimate: number;
+  nextPageToken?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Gmail Service — one instance per access token (per session)
 // ---------------------------------------------------------------------------
@@ -72,6 +115,27 @@ export class GmailService {
     return summaries;
   }
 
+  async listSpamEmails(
+    query?: string,
+    maxResults: number = 20
+  ): Promise<EmailSummary[]> {
+    return this.listEmails(this.buildSpamQuery(query), maxResults);
+  }
+
+  private async listMessageIds(
+    query: string,
+    maxResults: number
+  ): Promise<string[]> {
+    const remaining = Math.min(maxResults, 500);
+    const res = await this.gmail.users.messages.list({
+      userId: "me",
+      q: query,
+      maxResults: remaining,
+    });
+
+    return (res.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+  }
+
   private async getEmailSummary(messageId: string): Promise<EmailSummary> {
     const res = await this.gmail.users.messages.get({
       userId: "me",
@@ -107,32 +171,7 @@ export class GmailService {
       format: "full",
     });
 
-    const headers = res.data.payload?.headers ?? [];
-    const hdr = (name: string) =>
-      headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())
-        ?.value ?? "";
-
-    const headersMap: Record<string, string> = {};
-    for (const h of headers) {
-      if (h.name && h.value) headersMap[h.name] = h.value;
-    }
-
-    const body = this.extractBody(res.data.payload ?? {});
-    const unsubscribeLinks = this.parseUnsubscribeLinks(headersMap, body);
-
-    return {
-      id: res.data.id!,
-      threadId: res.data.threadId!,
-      subject: hdr("Subject"),
-      from: hdr("From"),
-      to: hdr("To"),
-      date: hdr("Date"),
-      snippet: res.data.snippet ?? "",
-      body,
-      labelIds: res.data.labelIds ?? [],
-      headers: headersMap,
-      unsubscribeLinks,
-    };
+    return this.messageToEmailDetail(res.data);
   }
 
   // -----------------------------------------------------------------------
@@ -148,6 +187,246 @@ export class GmailService {
       },
     });
     return { success: true };
+  }
+
+  // -----------------------------------------------------------------------
+  // delete_email — move to Trash, not permanent delete
+  // -----------------------------------------------------------------------
+
+  async deleteEmail(messageId: string): Promise<{ success: boolean }> {
+    await this.gmail.users.messages.trash({
+      userId: "me",
+      id: messageId,
+    });
+    return { success: true };
+  }
+
+  async emptySpam(maxResults: number = 100): Promise<EmptySpamResult> {
+    const messageIds = await this.listMessageIds(
+      this.buildSpamQuery(),
+      Math.min(maxResults, 500)
+    );
+
+    for (const messageId of messageIds) {
+      await this.deleteEmail(messageId);
+    }
+
+    return {
+      success: true,
+      processed: messageIds.length,
+      messageIds,
+    };
+  }
+
+  async moveEmail(
+    messageId: string,
+    destination: MoveDestination
+  ): Promise<MoveEmailResult> {
+    const requestBody = this.getMoveRequestBody(destination);
+
+    const res = await this.gmail.users.messages.modify({
+      userId: "me",
+      id: messageId,
+      requestBody,
+    });
+
+    return {
+      success: true,
+      destination,
+      labelIds: res.data.labelIds ?? [],
+    };
+  }
+
+  // -----------------------------------------------------------------------
+  // create_draft — create a Gmail draft without sending it
+  // -----------------------------------------------------------------------
+
+  async createDraft(input: CreateDraftInput): Promise<CreateDraftResult> {
+    const raw = this.buildRawMessage(input);
+
+    const res = await this.gmail.users.drafts.create({
+      userId: "me",
+      requestBody: {
+        message: { raw, threadId: input.threadId },
+      },
+    });
+
+    return {
+      success: true,
+      draftId: res.data.id!,
+      messageId: res.data.message?.id ?? "",
+      threadId: res.data.message?.threadId ?? "",
+    };
+  }
+
+  async listDrafts(
+    query?: string,
+    maxResults: number = 20,
+    includeSpamTrash: boolean = false
+  ): Promise<DraftListResult> {
+    const res = await this.gmail.users.drafts.list({
+      userId: "me",
+      q: query || undefined,
+      maxResults: Math.min(maxResults, 100),
+      includeSpamTrash,
+    });
+
+    return {
+      drafts: res.data.drafts ?? [],
+      resultSizeEstimate: res.data.resultSizeEstimate ?? 0,
+      nextPageToken: res.data.nextPageToken ?? undefined,
+    };
+  }
+
+  async getDraft(draftId: string): Promise<{
+    id: string;
+    message?: EmailDetail;
+  }> {
+    const res = await this.gmail.users.drafts.get({
+      userId: "me",
+      id: draftId,
+      format: "full",
+    });
+
+    return {
+      id: res.data.id!,
+      message: res.data.message
+        ? this.messageToEmailDetail(res.data.message)
+        : undefined,
+    };
+  }
+
+  async updateDraft(
+    draftId: string,
+    input: CreateDraftInput
+  ): Promise<CreateDraftResult> {
+    const raw = this.buildRawMessage(input);
+
+    const res = await this.gmail.users.drafts.update({
+      userId: "me",
+      id: draftId,
+      requestBody: {
+        id: draftId,
+        message: { raw, threadId: input.threadId },
+      },
+    });
+
+    return {
+      success: true,
+      draftId: res.data.id!,
+      messageId: res.data.message?.id ?? "",
+      threadId: res.data.message?.threadId ?? "",
+    };
+  }
+
+  async deleteDraft(draftId: string): Promise<{ success: boolean }> {
+    await this.gmail.users.drafts.delete({
+      userId: "me",
+      id: draftId,
+    });
+    return { success: true };
+  }
+
+  async sendDraft(draftId: string): Promise<{
+    success: boolean;
+    messageId: string;
+    threadId: string;
+    labelIds: string[];
+  }> {
+    const res = await this.gmail.users.drafts.send({
+      userId: "me",
+      requestBody: {
+        id: draftId,
+      },
+    });
+
+    return {
+      success: true,
+      messageId: res.data.id ?? "",
+      threadId: res.data.threadId ?? "",
+      labelIds: res.data.labelIds ?? [],
+    };
+  }
+
+  // -----------------------------------------------------------------------
+  // thread tools
+  // -----------------------------------------------------------------------
+
+  async listThreads(
+    query?: string,
+    maxResults: number = 20,
+    includeSpamTrash: boolean = false,
+    labelIds?: string[]
+  ): Promise<ThreadListResult> {
+    const res = await this.gmail.users.threads.list({
+      userId: "me",
+      q: query || undefined,
+      maxResults: Math.min(maxResults, 100),
+      includeSpamTrash,
+      labelIds,
+    });
+
+    return {
+      threads: res.data.threads ?? [],
+      resultSizeEstimate: res.data.resultSizeEstimate ?? 0,
+      nextPageToken: res.data.nextPageToken ?? undefined,
+    };
+  }
+
+  async getThread(threadId: string): Promise<{
+    id: string;
+    historyId?: string | null;
+    messages: EmailDetail[];
+  }> {
+    const res = await this.gmail.users.threads.get({
+      userId: "me",
+      id: threadId,
+      format: "full",
+    });
+
+    return {
+      id: res.data.id!,
+      historyId: res.data.historyId,
+      messages: (res.data.messages ?? []).map((m) =>
+        this.messageToEmailDetail(m)
+      ),
+    };
+  }
+
+  async modifyThread(
+    threadId: string,
+    addLabels: string[] = [],
+    removeLabels: string[] = []
+  ): Promise<gmail_v1.Schema$Thread> {
+    const addLabelIds = await this.resolveLabelIds(addLabels, true);
+    const removeLabelIds = await this.resolveLabelIds(removeLabels, false);
+
+    const res = await this.gmail.users.threads.modify({
+      userId: "me",
+      id: threadId,
+      requestBody: {
+        addLabelIds,
+        removeLabelIds,
+      },
+    });
+
+    return res.data;
+  }
+
+  async trashThread(threadId: string): Promise<gmail_v1.Schema$Thread> {
+    const res = await this.gmail.users.threads.trash({
+      userId: "me",
+      id: threadId,
+    });
+    return res.data;
+  }
+
+  async untrashThread(threadId: string): Promise<gmail_v1.Schema$Thread> {
+    const res = await this.gmail.users.threads.untrash({
+      userId: "me",
+      id: threadId,
+    });
+    return res.data;
   }
 
   // -----------------------------------------------------------------------
@@ -189,6 +468,40 @@ export class GmailService {
       },
     });
     return created.data.id!;
+  }
+
+  private async resolveLabelIds(
+    labels: string[],
+    createIfMissing: boolean
+  ): Promise<string[]> {
+    const values = labels.map((l) => l.trim()).filter(Boolean);
+    if (values.length === 0) return [];
+
+    const res = await this.gmail.users.labels.list({ userId: "me" });
+    const existing = res.data.labels ?? [];
+    const ids: string[] = [];
+
+    for (const value of values) {
+      const label = existing.find(
+        (l) =>
+          l.id?.toLowerCase() === value.toLowerCase() ||
+          l.name?.toLowerCase() === value.toLowerCase()
+      );
+
+      if (label?.id) {
+        ids.push(label.id);
+        continue;
+      }
+
+      if (createIfMissing) {
+        ids.push(await this.getOrCreateLabel(value));
+        continue;
+      }
+
+      throw new Error(`Label "${value}" does not exist.`);
+    }
+
+    return [...new Set(ids)];
   }
 
   // -----------------------------------------------------------------------
@@ -362,6 +675,35 @@ export class GmailService {
     return "";
   }
 
+  private messageToEmailDetail(message: gmail_v1.Schema$Message): EmailDetail {
+    const headers = message.payload?.headers ?? [];
+    const hdr = (name: string) =>
+      headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())
+        ?.value ?? "";
+
+    const headersMap: Record<string, string> = {};
+    for (const h of headers) {
+      if (h.name && h.value) headersMap[h.name] = h.value;
+    }
+
+    const body = this.extractBody(message.payload ?? {});
+    const unsubscribeLinks = this.parseUnsubscribeLinks(headersMap, body);
+
+    return {
+      id: message.id!,
+      threadId: message.threadId!,
+      subject: hdr("Subject"),
+      from: hdr("From"),
+      to: hdr("To"),
+      date: hdr("Date"),
+      snippet: message.snippet ?? "",
+      body,
+      labelIds: message.labelIds ?? [],
+      headers: headersMap,
+      unsubscribeLinks,
+    };
+  }
+
   private parseUnsubscribeLinks(
     headers: Record<string, string>,
     body: string
@@ -386,6 +728,32 @@ export class GmailService {
     return matches ?? [];
   }
 
+  private buildSpamQuery(query?: string): string {
+    const trimmed = query?.trim();
+    return trimmed ? `in:spam (${trimmed})` : "in:spam";
+  }
+
+  private getMoveRequestBody(
+    destination: MoveDestination
+  ): { addLabelIds?: string[]; removeLabelIds?: string[] } {
+    switch (destination) {
+      case "inbox":
+        return {
+          addLabelIds: ["INBOX"],
+          removeLabelIds: ["SPAM", "TRASH"],
+        };
+      case "spam":
+        return {
+          addLabelIds: ["SPAM"],
+          removeLabelIds: ["INBOX"],
+        };
+      case "archive":
+        return {
+          removeLabelIds: ["INBOX", "SPAM"],
+        };
+    }
+  }
+
   private extractUnsubscribeLinksFromBody(body: string): string[] {
     const links: string[] = [];
     // Match href links near "unsubscribe" text
@@ -404,5 +772,60 @@ export class GmailService {
       }
     }
     return [...new Set(links)];
+  }
+
+  private buildRawMessage(input: CreateDraftInput): string {
+    const contentType =
+      input.bodyFormat === "html"
+        ? 'text/html; charset="UTF-8"'
+        : 'text/plain; charset="UTF-8"';
+
+    const headers: string[] = [
+      `To: ${this.formatRecipients("to", input.to)}`,
+      `Subject: ${this.encodeHeader("subject", input.subject)}`,
+      "MIME-Version: 1.0",
+      `Content-Type: ${contentType}`,
+      "Content-Transfer-Encoding: 8bit",
+    ];
+
+    if (input.cc?.length) {
+      headers.splice(1, 0, `Cc: ${this.formatRecipients("cc", input.cc)}`);
+    }
+    if (input.bcc?.length) {
+      headers.splice(1, 0, `Bcc: ${this.formatRecipients("bcc", input.bcc)}`);
+    }
+
+    const rawMessage = [...headers, "", input.body].join("\r\n");
+    return Buffer.from(rawMessage).toString("base64url");
+  }
+
+  private formatRecipients(field: string, recipients: string[]): string {
+    const values = recipients.map((r) => r.trim()).filter(Boolean);
+    if (values.length === 0) {
+      throw new Error(`At least one ${field} recipient is required.`);
+    }
+
+    for (const value of values) {
+      this.assertSafeHeaderValue(field, value);
+    }
+
+    return values.join(", ");
+  }
+
+  private encodeHeader(field: string, value: string): string {
+    const trimmed = value.trim();
+    this.assertSafeHeaderValue(field, trimmed);
+
+    if (/^[\x20-\x7E]*$/.test(trimmed)) {
+      return trimmed;
+    }
+
+    return `=?UTF-8?B?${Buffer.from(trimmed, "utf-8").toString("base64")}?=`;
+  }
+
+  private assertSafeHeaderValue(field: string, value: string): void {
+    if (/[\r\n]/.test(value)) {
+      throw new Error(`${field} must not contain newline characters.`);
+    }
   }
 }
