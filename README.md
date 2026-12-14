@@ -1,10 +1,12 @@
-# Gmail MCP Server
+# Multi-account Gmail MCP Server
 
-### Multi-Account Gmail for AI Agents & Assistants
+### Gmail for AI Agents & Assistants
 
-An open-source [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives AI agents and assistants full read and write access to Gmail. Connect multiple Gmail accounts, search emails and threads, review Spam, manage drafts, archive, label, delete to Trash, and auto-unsubscribe. All through one server.
+A Gmail MCP server for multiple accounts: connect two, five or ten Gmail inboxes and search them all in one call. This open-source [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server gives Claude, Cursor, Windsurf and other AI agents full read and write access to Gmail: search, archive, label, draft, send, and unsubscribe from newsletters. This fork extends it with full draft management, thread management, spam review and configurable request logging.
 
-![Gmail MCP Server Banner](banner.png)
+**[Website and setup guide](https://multi-account-gmail-mcp.vercel.app)** · [Tools](#available-tools) · [FAQ](#faq) · [Security](#security) · [Report an issue](https://github.com/navbuildz/multi-account-gmail-mcp/issues)
+
+![Multi-account Gmail MCP server for Claude, Cursor and Windsurf](banner.png)
 
 Works with **Claude**, **OpenClaw**, **Cursor**, **Windsurf**, **Cline**, **Continue**, and any MCP-compatible client.
 
@@ -14,7 +16,7 @@ Works with **Claude**, **OpenClaw**, **Cursor**, **Windsurf**, **Cline**, **Cont
 
 ## Why This Exists
 
-Most AI tools ship with a Gmail integration that can only read emails from a single account. No archiving. No labeling. No unsubscribing. And if you use multiple Gmail accounts? You're out of luck.
+Most AI tools ship with a Gmail integration tied to a single account, with no way to unsubscribe, and they only work inside one app. If you use multiple Gmail accounts, or want the same email tools in Claude, Cursor and your own agents, you're out of luck.
 
 This MCP server fixes that. One server, all your accounts, full read and write access.
 
@@ -22,21 +24,17 @@ This MCP server fixes that. One server, all your accounts, full read and write a
 
 | Feature | Built-in Gmail (Claude) | Gmail MCP Server |
 |---|---|---|
-| Read emails | Yes | Yes |
-| Write / modify emails | No | **Yes** |
-| Multiple Gmail accounts | No | **Yes** |
-| Archive emails | No | **Yes** |
-| Apply labels | No | **Yes** |
-| Manage drafts | No | **Yes** |
-| Manage threads | No | **Yes** |
-| Delete emails to Trash | No | **Yes** |
-| Review and empty Spam | No | **Yes** |
-| Auto-unsubscribe | No | **Yes** |
-| Works with OpenClaw | No | **Yes** |
-| Works with Cursor | No | **Yes** |
-| Works with Windsurf | No | **Yes** |
-| Works with Cline | No | **Yes** |
-| Open source | No | **Yes** |
+| Read and search emails | Yes | Yes |
+| Drafts, send, labels | Yes | Yes |
+| Multiple Gmail accounts at once | No | **Yes** |
+| Search across all accounts in one call | No | **Yes** |
+| Full draft management (create, list, get, update, delete, send with review token) | No | **Yes** |
+| Thread management (list, label, trash/untrash) | No | **Yes** |
+| Spam review and batch empty | No | **Yes** |
+| Unsubscribe (RFC 8058 one-click + mailto) | No | **Yes** |
+| Configurable request logging | No | **Yes** |
+| Works with OpenClaw, Cursor, Windsurf, Cline | No | **Yes** |
+| Self-hosted, open source | No | **Yes** |
 
 ---
 
@@ -50,17 +48,18 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 
 ## Gmail MCP Server Features
 
-- **Multi-account support.** Connect multiple Gmail accounts and switch between them, or query all at once.
-- **Full read and write access.** Not just reading emails. Archive, label, draft, delete to Trash, modify, and unsubscribe.
+- **Multi-account support.** Connect multiple Gmail accounts and pick one per call, or search all of them at once.
+- **Full read and write access.** Not just reading emails. Archive, label, draft, send, and unsubscribe.
 - **Gmail search syntax.** Use Gmail's query language: `is:unread`, `from:`, `newer_than:7d`, `has:attachment`, and more.
-- **Auto-unsubscribe.** Finds and triggers unsubscribe links automatically. Supports List-Unsubscribe headers, mailto links, and body link scanning.
+- **Honest unsubscribe.** Uses the RFC 8058 one-click POST or sends the `mailto:` request from the right account, and only reports success when the sender accepted it. Anything that needs a human click comes back as a link to open.
 - **Draft management.** List, inspect, create, update, delete, and send Gmail drafts with explicit confirmation for sending.
 - **Thread management.** List, inspect, label, trash, and untrash full Gmail conversations.
 - **Guarded deletion.** Move email to Gmail Trash only after an explicit confirmation phrase.
 - **Spam review workflow.** List Spam, move false positives back to Inbox, or batch-move Spam to Trash with confirmation.
+- **Configurable request logging.** `LOG_LEVEL` env (`silent`/`error`/`warn`/`info`/`debug`) with per-request IDs and MCP call summaries in the logs.
 - **Batch operations.** Fetch batches of emails for AI-powered triage and bulk actions.
 - **Secure by design.** OAuth 2.0 authentication, AES-256-GCM encrypted token storage, minimal Gmail scopes.
-- **Deploy anywhere.** Railway, Docker, or your own server.
+- **Deploy anywhere.** Vercel (free), Railway, Docker, or your own server.
 
 ---
 
@@ -97,17 +96,17 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 | `delete_email` | Move an email to Gmail Trash after explicit confirmation |
 | `move_email` | Move an email to `inbox`, `spam`, or `archive` |
 | `apply_label` | Apply a label to an email. Creates the label if it doesn't exist |
-
 ### Drafts
 
 | Tool | Description |
 |---|---|
-| `create_draft` | Create a Gmail draft without sending it |
+| `create_draft` | Create a Gmail draft without sending it. Use this when the user wants an email written or prepared, but not sent |
 | `list_drafts` | List Gmail drafts. Supports `account="all"` |
 | `get_draft` | Get a specific draft by ID |
 | `update_draft` | Replace an existing draft's content without sending |
 | `delete_draft` | Delete a draft after explicit confirmation |
 | `send_draft` | Send an existing draft only after review-token and explicit confirmation |
+| `send_email` | Send a new email or reply, or send an existing draft by `draft_id` |
 
 ### Spam and Unsubscribe
 
@@ -115,7 +114,7 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 |---|---|
 | `list_spam_emails` | List emails in Spam. Supports optional extra query and `account="all"` |
 | `empty_spam` | Batch-move Spam emails to Trash after explicit confirmation |
-| `unsubscribe_email` | Auto-unsubscribe from mailing lists and newsletters |
+| `unsubscribe_email` | Unsubscribe from a mailing list (one-click POST or mailto), or return the link to click |
 
 ### Batch and Triage
 
@@ -126,6 +125,8 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 ---
 
 ## Setup Guide: Deploy in 5 Minutes
+
+Prefer a shorter walkthrough? The [website](https://multi-account-gmail-mcp.vercel.app/#setup) has the same four steps with copy-paste config for Claude, Cursor and Windsurf.
 
 ### Prerequisites
 
@@ -149,7 +150,15 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 
 ### Step 2: Deploy
 
-#### Option A: Deploy to Railway (Recommended)
+#### Option A: Deploy to Vercel (free)
+
+1. Import this repo in Vercel. `vercel.json` sets the Express preset
+2. In the project, go to **Storage** and add **Upstash for Redis** (free plan). This sets `KV_REST_API_URL` and `KV_REST_API_TOKEN`, which is where connected accounts are saved (Vercel's disk does not persist)
+3. Add the environment variables from the table below, with `SERVER_URL` set to `https://<project>.vercel.app` and no `PORT`
+4. Add `https://<project>.vercel.app/oauth/callback` as an **Authorized redirect URI** in Google Cloud Console
+5. Deploy
+
+#### Option B: Deploy to Railway
 
 1. Click the Deploy button above, or create a new project on [Railway](https://railway.app) connected to this repo
 2. Add these environment variables:
@@ -160,7 +169,8 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 | `GOOGLE_CLIENT_SECRET` | Your OAuth Client Secret |
 | `ENCRYPTION_KEY` | Any random string (32+ characters) |
 | `ADMIN_PASSWORD` | Password for the setup page |
-| `SERVER_URL` | Your Railway app URL (e.g., `https://your-app.railway.app`) |
+| `MCP_SECRET` | A long random string (`openssl rand -hex 24`). The MCP endpoint is `/mcp/<MCP_SECRET>`; without it every MCP request returns 404 |
+| `SERVER_URL` | Your app URL (e.g., `https://your-app.railway.app`) |
 | `PORT` | `3000` |
 | `LOG_LEVEL` | Optional. `info` by default. Use `warn`, `error`, or `silent` for less logging, or `debug` for more |
 
@@ -168,7 +178,7 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 4. Update `SERVER_URL` with the generated domain
 5. Update the **Authorized redirect URI** in Google Cloud Console to `https://your-domain.railway.app/oauth/callback`
 
-#### Option B: Self-Host
+#### Option C: Self-Host
 
 ```bash
 git clone https://github.com/navbuildz/gmail-mcp-server.git
@@ -180,7 +190,7 @@ npm run build
 npm start
 ```
 
-#### Option C: Docker
+#### Option D: Docker
 
 ```bash
 docker build -t gmail-mcp-server .
@@ -189,10 +199,39 @@ docker run -p 3000:3000 \
   -e GOOGLE_CLIENT_SECRET=your-client-secret \
   -e ENCRYPTION_KEY=your-random-string \
   -e ADMIN_PASSWORD=your-password \
+  -e MCP_SECRET=your-long-random-secret \
   -e SERVER_URL=https://your-domain.com \
   -e LOG_LEVEL=info \
   gmail-mcp-server
 ```
+
+#### Keep your accounts across Docker restarts
+
+The container stores connected accounts (encrypted) in `/app/data`. Mount that folder on a volume, or every new container starts with no accounts:
+
+```bash
+docker run -p 3000:3000 -v gmail-mcp-data:/app/data \
+  -e GOOGLE_CLIENT_ID=... -e GOOGLE_CLIENT_SECRET=... \
+  -e ENCRYPTION_KEY=... -e ADMIN_PASSWORD=... \
+  -e MCP_SECRET=... -e SERVER_URL=https://your-domain.com \
+  gmail-mcp-server
+```
+
+With Docker Compose:
+
+```yaml
+services:
+  gmail-mcp:
+    image: gmail-mcp-server
+    ports: ["3000:3000"]
+    env_file: .env
+    volumes:
+      - gmail-mcp-data:/app/data
+volumes:
+  gmail-mcp-data:
+```
+
+Docker Swarm, Kubernetes or any setup where the container can move between nodes: a local volume stays on one node. Either use shared storage for `/app/data` (NFS, a cloud volume), or skip the disk and set `KV_REST_API_URL` and `KV_REST_API_TOKEN` from a free [Upstash Redis](https://upstash.com) database. The server then keeps accounts in Redis and works the same wherever it runs. Keep `ENCRYPTION_KEY` the same across restarts, or stored tokens cannot be decrypted.
 
 ### Step 3: Connect Gmail Accounts
 
@@ -202,7 +241,7 @@ docker run -p 3000:3000 \
 4. Sign in with Google and grant permissions
 5. Repeat for each Gmail account you want to connect
 
-> **Railway users:** After adding accounts, copy the `TOKENS_DATA` value shown on the setup page and add it as an environment variable in Railway. This keeps your accounts connected across redeploys.
+> **Railway users without Redis:** After adding accounts, copy the `TOKENS_DATA=` value from the server logs and add it as an environment variable in Railway. This keeps your accounts connected across redeploys.
 
 ---
 
@@ -212,7 +251,7 @@ docker run -p 3000:3000 \
 2. Click **+** → Add custom connector
 3. Fill in:
    - **Name**: `Gmail` (or any name you prefer)
-   - **Remote MCP server URL**: `https://your-server-url/mcp`
+   - **Remote MCP server URL**: `https://your-server-url/mcp/<MCP_SECRET>` (choose "No sign-in"; the secret in the path is the credential)
    - Leave OAuth fields blank
 4. Click **Add**
 5. Start a new conversation and try: *"List my connected Gmail accounts"*
@@ -227,7 +266,7 @@ Add to your Cursor MCP settings (`.cursor/mcp.json`):
 {
   "mcpServers": {
     "gmail": {
-      "url": "https://your-server-url/mcp"
+      "url": "https://your-server-url/mcp/<MCP_SECRET>"
     }
   }
 }
@@ -243,7 +282,7 @@ Add to your Windsurf MCP configuration:
 {
   "mcpServers": {
     "gmail": {
-      "serverUrl": "https://your-server-url/mcp"
+      "serverUrl": "https://your-server-url/mcp/<MCP_SECRET>"
     }
   }
 }
@@ -253,10 +292,10 @@ Add to your Windsurf MCP configuration:
 
 ## Multi-Account Gmail Setup
 
-Connect as many Gmail accounts as you need. Every tool accepts an `account` parameter:
+Connect as many Gmail accounts as you need. Every tool takes an `account` parameter:
 
 - Use a specific email: `"account": "user@gmail.com"`
-- Query all accounts at once: `"account": "all"`
+- Search all accounts at once: `"account": "all"` (`list_emails` and `batch_process` only; tools that change or send mail act on one account at a time)
 
 **Example prompts you can try:**
 - *"Show me unread emails from the last 2 days across all accounts"*
@@ -264,7 +303,7 @@ Connect as many Gmail accounts as you need. Every tool accepts an `account` para
 - *"Draft a reply to this email but do not send it"*
 - *"Show me this Gmail thread and summarize the conversation"*
 - *"Show me spam emails so I can check for false positives"*
-- *"Unsubscribe from newsletters in all accounts"*
+- *"Find newsletters in each of my accounts and unsubscribe"*
 - *"Find emails with attachments from the last week in work@gmail.com"*
 
 Deletion safety: `delete_email` moves a message to Gmail Trash, not permanent deletion. Before calling it, the agent should ask the user to confirm with `DELETE <message_id>`, and the tool refuses to run unless that exact confirmation is provided.
@@ -277,15 +316,15 @@ Draft safety: `create_draft`, `get_draft`, and `update_draft` return the draft c
 
 ---
 
-## Auto-Unsubscribe from Newsletters with AI
+## Unsubscribe from Newsletters with AI
 
-The `unsubscribe_email` tool handles the entire unsubscribe process:
+The `unsubscribe_email` tool tries, in order:
 
-1. Checks the `List-Unsubscribe` header (RFC 8058 one-click POST)
-2. Tries HTTP unsubscribe links from the header
-3. Sends an unsubscribe email via `mailto:` links
-4. Scans the email body for unsubscribe URLs
-5. Returns manual links if automatic unsubscribe isn't possible
+1. **One-click POST** ([RFC 8058](https://datatracker.ietf.org/doc/html/rfc8058)) when the email has `List-Unsubscribe` plus `List-Unsubscribe-Post`. A 2xx response counts as confirmed.
+2. **mailto:** sends the unsubscribe email from the account that received the newsletter.
+3. **Manual links.** If neither works, it returns the unsubscribe links (from the header and the body) for you to open. It never opens a link and calls that success, because most landing pages still need a click.
+
+Every call returns a `status`: `confirmed` (one-click accepted), `sent` (mailto sent), `needs_manual_click` (links returned), or `failed` (no unsubscribe mechanism found).
 
 Try it: *"Find newsletters from the last month and unsubscribe from all of them"*
 
@@ -301,7 +340,7 @@ Try it: *"Find newsletters from the last month and unsubscribe from all of them"
 | [Windsurf](https://codeium.com/windsurf) | Supported | MCP configuration |
 | [Cline](https://github.com/cline/cline) | Supported | MCP settings |
 | [Continue](https://continue.dev) | Supported | MCP configuration |
-| Any MCP-compatible client | Supported | Point to the `/mcp` endpoint |
+| Any MCP-compatible client | Supported | Point to the `/mcp/<MCP_SECRET>` endpoint |
 
 ---
 
@@ -310,11 +349,11 @@ Try it: *"Find newsletters from the last month and unsubscribe from all of them"
 ```
 AI Agent / Assistant (Claude, OpenClaw, Cursor, Windsurf, Cline)
   ↓ MCP Protocol (Streamable HTTP)
-Gmail MCP Server (Railway / Self-hosted / Docker)
-  ├── /mcp             MCP endpoint (tools)
+Gmail MCP Server (Vercel / Railway / Self-hosted / Docker)
+  ├── /mcp/<secret>    MCP endpoint (tools)
   ├── /setup           Admin page (add/remove accounts)
   ├── /oauth/callback  Google OAuth callback
-  └── Token Store      Encrypted refresh tokens
+  └── Token Store      Encrypted refresh tokens (Upstash Redis, or a file)
         ↓
 Gmail API (per-account OAuth tokens)
 ```
@@ -325,8 +364,10 @@ Gmail API (per-account OAuth tokens)
 
 - **OAuth 2.0** for authentication with Google
 - **AES-256-GCM** encrypted refresh token storage
-- **Minimal scopes** using only `gmail.readonly` and `gmail.modify`
+- **Scopes:** `gmail.readonly`, `gmail.modify` (which also covers drafts and sending) and `userinfo.email` (to know which account was connected). No full `mail.google.com` access, so nothing is ever permanently deleted
 - **No passwords stored.** Your Gmail password never touches the server
+- **Secret MCP endpoint.** `/mcp/<MCP_SECRET>` is the only way in; anyone with that URL can use every tool, so treat it like a password
+- **Sending is explicit.** `create_draft` never sends; `send_email` does, immediately. Set `send_email` to require approval in your MCP client if you want a confirmation step
 - **Password-protected setup.** The `/setup` page requires admin authentication
 - **Revocable anytime** from [Google Account Permissions](https://myaccount.google.com/permissions)
 
@@ -348,6 +389,36 @@ The `list_emails` and `batch_process` tools accept Gmail's full search syntax:
 | `after:2025/01/01 before:2025/02/01` | Emails in a date range |
 | `label:important is:unread` | Unread important emails |
 | `larger:5M` | Emails larger than 5MB |
+
+---
+
+## FAQ
+
+### Can I use multiple Gmail accounts with Claude?
+
+Yes. Connect each account once on the `/setup` page, then add the server to Claude as a custom connector. Every tool takes an `account` parameter, and `list_emails` and `batch_process` accept `"account": "all"` to search every inbox in one call.
+
+### How is this Gmail MCP server for multiple accounts different from the built-in Gmail connector?
+
+The built-in connector works with one account. This server holds as many as you connect, searches across all of them at once, unsubscribes from newsletters, and works with Cursor, Windsurf, Cline and any other MCP client, not just Claude.
+
+### Does it work with Claude Desktop?
+
+Yes, through Claude's custom connector. In Claude go to Settings, then Connectors, then Add custom connector, and paste your `/mcp/<MCP_SECRET>` URL. The server runs on your own host (Vercel, Railway, Docker or a VPS); a local mode that Claude Desktop launches directly is not built yet.
+
+### Does it work with Google Workspace accounts?
+
+It is built and tested with personal Gmail accounts. Workspace support is on the to-do list below.
+
+### Is it safe to give an MCP server access to Gmail?
+
+It asks only for `gmail.readonly` and `gmail.modify`, never full `mail.google.com` access, so nothing is permanently deleted. Refresh tokens are encrypted with AES-256-GCM, and you can revoke access any time from your [Google Account permissions](https://myaccount.google.com/permissions). See [Security](#security).
+
+### Can it unsubscribe from newsletters?
+
+Yes. See [Unsubscribe from Newsletters with AI](#unsubscribe-from-newsletters-with-ai). It only reports success when the sender accepted the request.
+
+More answers, with the same questions as structured data, are on the [website FAQ](https://multi-account-gmail-mcp.vercel.app/#faq).
 
 ---
 
@@ -387,4 +458,4 @@ PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 ---
 
-If this project is useful to you, give it a star. It helps others find it.
+If this project is useful to you, give it a star. It helps others find it. Website: [multi-account-gmail-mcp.vercel.app](https://multi-account-gmail-mcp.vercel.app).

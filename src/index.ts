@@ -1,9 +1,12 @@
+#!/usr/bin/env node
 import express, { Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { randomBytes } from "crypto";
 import { google } from "googleapis";
 import { z } from "zod";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { Redis } from "@upstash/redis";
 import { GmailService } from "./gmail-service.js";
 import { TokenStore } from "./token-store.js";
 
@@ -17,6 +20,9 @@ const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID!;
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET!;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD!;
 const LOG_LEVEL = (process.env.LOG_LEVEL || "info").toLowerCase();
+// The MCP endpoint lives at /mcp/<MCP_SECRET>. Claude custom connectors cannot
+// send a header, so the secret in the path is what keeps the mailbox private.
+const MCP_SECRET = process.env.MCP_SECRET!;
 const SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/gmail.modify",
@@ -1126,7 +1132,7 @@ function createMcpServer(): McpServer {
   // ---- unsubscribe_email ----
   server.tool(
     "unsubscribe_email",
-    "Attempt to unsubscribe from a mailing list. Tries List-Unsubscribe header (HTTP and mailto), then scans the email body for unsubscribe links.",
+    "Unsubscribe from a mailing list. Uses RFC 8058 one-click POST when offered, else sends the List-Unsubscribe mailto from this account. Returns status: confirmed | sent | needs_manual_click (links in manualLinks) | failed. Only confirmed/sent count as done.",
     {
       account: z
         .string()
@@ -1143,6 +1149,98 @@ function createMcpServer(): McpServer {
           {
             type: "text" as const,
             text: JSON.stringify({ account, ...result }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- compose fields shared by send_email ----
+  const addressList = z
+    .array(z.string())
+    .optional();
+  const composeFields = {
+    account: z
+      .string()
+      .describe("Email address of the connected account to write from (not 'all')"),
+    to: addressList.describe(
+      "Recipients, e.g. ['jane@example.com', 'Bob <bob@example.com>']. Optional when replying: defaults to the original sender."
+    ),
+    cc: addressList.describe("Cc recipients"),
+    bcc: addressList.describe("Bcc recipients"),
+    subject: z
+      .string()
+      .optional()
+      .describe("Subject line. Optional when replying: defaults to 'Re: <original subject>'."),
+    body: z.string().describe("Plain text body"),
+    html_body: z
+      .string()
+      .optional()
+      .describe("Optional HTML version of the body. The plain text body is still sent as the fallback."),
+    reply_to_message_id: z
+      .string()
+      .optional()
+      .describe("Gmail message ID to reply to. Keeps the message in the same thread with proper reply headers."),
+    reply_all: z
+      .boolean()
+      .default(false)
+      .describe("When replying without 'to', also include the original To and Cc recipients (except yourself)."),
+  };
+
+  const toCompose = (a: any) => ({
+    to: a.to,
+    cc: a.cc,
+    bcc: a.bcc,
+    subject: a.subject,
+    body: a.body,
+    htmlBody: a.html_body,
+    replyToMessageId: a.reply_to_message_id,
+    replyAll: a.reply_all,
+  });
+
+  const singleAccount = (account: string) => {
+    if (account.toLowerCase() === "all") {
+      throw new Error("Pick one account to write from; 'all' is only for reading.");
+    }
+    return resolveAccounts(account)[0];
+  };
+
+  // ---- send_email ----
+  server.tool(
+    "send_email",
+    "Send an email from a connected Gmail account. This delivers immediately and cannot be undone. Either compose a new message (to, subject, body) or pass draft_id to send an existing draft as saved. Supports replies in a thread via reply_to_message_id.",
+    {
+      ...composeFields,
+      body: z
+        .string()
+        .optional()
+        .describe("Plain text body. Required unless draft_id is given."),
+      draft_id: z
+        .string()
+        .optional()
+        .describe("Send this existing draft exactly as saved. When set, all other compose fields must be left out."),
+    },
+    async (args) => {
+      const email = singleAccount(args.account);
+      const gmail = await getGmailServiceForAccount(email);
+      let sent;
+      if (args.draft_id) {
+        const composed = ["to", "cc", "bcc", "subject", "body", "html_body", "reply_to_message_id"].filter(
+          (k) => (args as any)[k] !== undefined
+        );
+        if (composed.length) {
+          throw new Error(`draft_id sends the draft as saved; remove ${composed.join(", ")} or edit the draft first.`);
+        }
+        sent = await gmail.sendExistingDraft(args.draft_id);
+      } else {
+        if (args.body === undefined) throw new Error("body is required when not sending a draft.");
+        sent = await gmail.sendEmail(toCompose(args));
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ account: email, status: "sent", ...sent }, null, 2),
           },
         ],
       };
@@ -1251,29 +1349,100 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+// Serverless instances do not share memory, so read the accounts fresh.
+app.use(async (_req, _res, next) => {
+  try {
+    await tokenStore.refresh();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function secretMatches(given: string | undefined): boolean {
+  if (!MCP_SECRET || !given) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(MCP_SECRET);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 // ---------------------------------------------------------------------------
 // Admin auth middleware for /setup routes
 // ---------------------------------------------------------------------------
 
-function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const key =
-    req.query.key as string | undefined ??
-    req.headers["x-admin-key"] as string | undefined;
+// The password is posted once and never travels in a URL again (URLs land in
+// browser history and Vercel's request logs). A signed cookie carries the
+// session; five wrong passwords in an hour lock the login for that hour.
+const SESSION_MS = 12 * 60 * 60 * 1000;
+const MAX_ADMIN_FAILS = 5;
+const sign = (v: string) => createHmac("sha256", `${ADMIN_PASSWORD}|${MCP_SECRET}`).update(v).digest("hex");
+const makeSigned = (v: string) => `${v}.${sign(v)}`;
+function readSigned(token: string | undefined): string | null {
+  const i = (token || "").lastIndexOf(".");
+  if (i < 1) return null;
+  const v = token!.slice(0, i), sig = token!.slice(i + 1), want = sign(v);
+  return sig.length === want.length && timingSafeEqual(Buffer.from(sig), Buffer.from(want)) ? v : null;
+}
+const sessionOk = (req: Request) => {
+  const m = /(?:^|; )ymail_admin=([^;]+)/.exec(req.headers.cookie || "");
+  const v = readSigned(m ? decodeURIComponent(m[1]) : undefined);
+  return !!v && Number(v) > Date.now();
+};
+const lockRedis = (() => {
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  return url && token ? new Redis({ url, token }) : null;
+})();
+let memFails = 0;
+async function adminFails(add: boolean): Promise<number> {
+  if (!lockRedis) return add ? ++memFails : memFails;
+  if (!add) return Number((await lockRedis.get("gmail-mcp:admin-fails")) || 0);
+  const n = await lockRedis.incr("gmail-mcp:admin-fails");
+  if (n === 1) await lockRedis.expire("gmail-mcp:admin-fails", 3600);
+  return n;
+}
+const sameSecret = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-  if (key !== ADMIN_PASSWORD) {
-    res.status(401).send(`
+function loginPage(res: Response, status: number, note = ""): void {
+  res.status(status).send(`
       <html><body style="font-family:system-ui;max-width:400px;margin:80px auto;text-align:center">
         <h2>Admin Login</h2>
-        <form method="GET">
-          <input type="password" name="key" placeholder="Admin password" style="padding:8px;width:100%;box-sizing:border-box;margin-bottom:12px" />
+        ${note ? `<p style="color:#c00">${escapeHtml(note)}</p>` : ""}
+        <form method="POST" action="/setup/login">
+          <input type="password" name="key" placeholder="Admin password" autofocus style="padding:8px;width:100%;box-sizing:border-box;margin-bottom:12px" />
           <button type="submit" style="padding:8px 24px">Login</button>
         </form>
       </body></html>
     `);
-    return;
-  }
-  next();
 }
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const header = req.headers["x-admin-key"] as string | undefined;
+  if (sessionOk(req) || (header && sameSecret(header, ADMIN_PASSWORD))) return next();
+  loginPage(res, 401);
+}
+
+app.post("/setup/login", async (req: Request, res: Response) => {
+  try {
+    if ((await adminFails(false)) >= MAX_ADMIN_FAILS) return loginPage(res, 423, "Too many wrong passwords. Try again in an hour.");
+    const given = String(req.body?.key ?? "");
+    if (!sameSecret(given, ADMIN_PASSWORD)) {
+      await adminFails(true);
+      await new Promise((r) => setTimeout(r, 800));
+      return loginPage(res, 401, "Wrong password.");
+    }
+  } catch (err) {
+    console.error("[setup/login] lock check failed:", err);
+    return loginPage(res, 503, "Login is unavailable right now.");
+  }
+  const token = makeSigned(String(Date.now() + SESSION_MS));
+  res.setHeader("Set-Cookie", `ymail_admin=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; Secure; SameSite=Lax`);
+  res.redirect("/setup");
+});
 
 // ---------------------------------------------------------------------------
 // Setup page — manage connected Gmail accounts
@@ -1281,7 +1450,6 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 
 app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
   const accounts = tokenStore.listAccounts();
-  const key = _req.query.key as string;
   const message = _req.query.message as string | undefined;
 
   const accountRows = accounts.length > 0
@@ -1292,7 +1460,7 @@ app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
           <td>${a.email}</td>
           <td>${new Date(a.addedAt).toLocaleDateString()}</td>
           <td>
-            <form method="POST" action="/setup/remove?key=${encodeURIComponent(key)}" style="display:inline">
+            <form method="POST" action="/setup/remove" style="display:inline">
               <input type="hidden" name="email" value="${a.email}" />
               <button type="submit" onclick="return confirm('Remove ${a.email}?')" style="color:red;background:none;border:1px solid red;padding:4px 12px;cursor:pointer">Remove</button>
             </form>
@@ -1321,23 +1489,15 @@ app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
     </head>
     <body>
       <h1>Gmail MCP Server — Setup</h1>
-      ${message ? `<div class="msg">${message}</div>` : ""}
+      ${message ? `<div class="msg">${escapeHtml(message)}</div>` : ""}
       <table>
         <thead><tr><th>Account</th><th>Added</th><th></th></tr></thead>
         <tbody>${accountRows}</tbody>
       </table>
-      <a class="btn" href="/oauth/start?key=${encodeURIComponent(key)}">+ Add Gmail Account</a>
-      ${accounts.length > 0 ? `
-      <div style="margin-top:24px;padding:16px;background:#fff3cd;border-radius:6px">
-        <strong>Important:</strong> After adding/removing accounts, copy the value below and paste it as the <code>TOKENS_DATA</code> environment variable in Railway. This ensures accounts survive redeploys.
-        <div style="margin-top:8px">
-          <textarea readonly style="width:100%;height:60px;font-family:monospace;font-size:11px;box-sizing:border-box" onclick="this.select()">${tokenStore.getTokensDataForExport()}</textarea>
-        </div>
-      </div>
-      ` : ""}
+      <a class="btn" href="/oauth/start">+ Add Gmail Account</a>
       <hr style="margin-top:40px;border:none;border-top:1px solid #eee" />
       <p style="color:#888;font-size:13px">
-        MCP endpoint: <code>${SERVER_URL}/mcp</code><br/>
+        MCP endpoint: <code>${SERVER_URL}/mcp/${MCP_SECRET}</code><br/>
         Connected accounts: ${accounts.length}
       </p>
     </body>
@@ -1345,15 +1505,13 @@ app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
   `);
 });
 
-app.post("/setup/remove", requireAdmin, (req: Request, res: Response) => {
+app.post("/setup/remove", requireAdmin, async (req: Request, res: Response) => {
   const email = req.body.email;
-  const key = req.query.key as string;
-
   if (email && tokenStore.hasAccount(email)) {
-    tokenStore.removeAccount(email);
-    res.redirect(`/setup?key=${encodeURIComponent(key)}&message=${encodeURIComponent(`Removed ${email}`)}`);
+    await tokenStore.removeAccount(email);
+    res.redirect(`/setup?message=${encodeURIComponent(`Removed ${email}`)}`);
   } else {
-    res.redirect(`/setup?key=${encodeURIComponent(key)}&message=${encodeURIComponent("Account not found")}`);
+    res.redirect(`/setup?message=${encodeURIComponent("Account not found")}`);
   }
 });
 
@@ -1361,19 +1519,16 @@ app.post("/setup/remove", requireAdmin, (req: Request, res: Response) => {
 // OAuth flow — server-managed Google auth
 // ---------------------------------------------------------------------------
 
-app.get("/oauth/start", (req: Request, res: Response) => {
-  const key = req.query.key as string;
-  if (key !== ADMIN_PASSWORD) {
-    res.status(401).send("Unauthorized");
-    return;
-  }
+app.get("/oauth/start", requireAdmin, (_req: Request, res: Response) => {
 
   const oauth2 = makeOAuth2Client();
   const url = oauth2.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
     scope: SCOPES,
-    state: key, // pass admin key through OAuth flow
+    // A signed, short-lived state (never the password): the callback adds an
+    // account only for a flow this admin session started.
+    state: makeSigned(String(Date.now() + 10 * 60 * 1000)),
   });
 
   res.redirect(url);
@@ -1383,17 +1538,22 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
   const code = req.query.code as string;
   const state = req.query.state as string;
   const error = req.query.error as string;
+  const exp = readSigned(state);
+  if (!exp || Number(exp) < Date.now()) {
+    res.status(400).send("This sign-in link has expired. Start again from /setup.");
+    return;
+  }
 
   if (error) {
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`OAuth error: ${error}`)}`
+      `/setup?message=${encodeURIComponent(`OAuth error: ${error}`)}`
     );
     return;
   }
 
   if (!code) {
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent("No authorization code received")}`
+      `/setup?message=${encodeURIComponent("No authorization code received")}`
     );
     return;
   }
@@ -1404,7 +1564,7 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
 
     if (!tokens.refresh_token) {
       res.redirect(
-        `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent("No refresh token received. Try removing the app from your Google account permissions and re-adding.")}`
+        `/setup?message=${encodeURIComponent("No refresh token received. Try removing the app from your Google account permissions and re-adding.")}`
       );
       return;
     }
@@ -1417,15 +1577,15 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
 
     if (!email) {
       res.redirect(
-        `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent("Could not determine email address")}`
+        `/setup?message=${encodeURIComponent("Could not determine email address")}`
       );
       return;
     }
 
-    tokenStore.addAccount(email, tokens.refresh_token);
+    await tokenStore.addAccount(email, tokens.refresh_token);
 
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`Successfully connected ${email}`)}`
+      `/setup?message=${encodeURIComponent(`Successfully connected ${email}`)}`
     );
   } catch (err: any) {
     log("error", "OAuth callback failed", {
@@ -1433,7 +1593,7 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
       stack: err.stack,
     });
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`Error: ${err.message}`)}`
+      `/setup?message=${encodeURIComponent(`Error: ${err.message}`)}`
     );
   }
 });
@@ -1453,13 +1613,16 @@ app.get("/health", (_req, res) => {
 // MCP transport — Streamable HTTP (stateless: each request gets a fresh server)
 // ---------------------------------------------------------------------------
 
-app.post("/mcp", async (req: Request, res: Response) => {
+app.post("/mcp/:secret", async (req: Request, res: Response) => {
+  if (!secretMatches(req.params.secret as string)) {
+    res.status(404).send("Not found");
+    return;
+  }
   const mcpSummary = getMcpRequestSummary(req.body);
   log("info", "MCP request received", {
     requestId: res.locals.requestId,
     ...mcpSummary,
   });
-
   try {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless — no session tracking
@@ -1504,7 +1667,7 @@ app.post("/mcp", async (req: Request, res: Response) => {
   }
 });
 
-app.get("/mcp", async (req: Request, res: Response) => {
+app.get("/mcp/:secret", async (req: Request, res: Response) => {
   res.status(405).json({
     jsonrpc: "2.0",
     error: { code: -32000, message: "SSE streams not supported in stateless mode. Use POST." },
@@ -1512,7 +1675,7 @@ app.get("/mcp", async (req: Request, res: Response) => {
   });
 });
 
-app.delete("/mcp", async (req: Request, res: Response) => {
+app.delete("/mcp/:secret", async (req: Request, res: Response) => {
   res.status(405).json({
     jsonrpc: "2.0",
     error: { code: -32000, message: "Session management not used in stateless mode." },
@@ -1524,11 +1687,14 @@ app.delete("/mcp", async (req: Request, res: Response) => {
 // Start
 // ---------------------------------------------------------------------------
 
-app.listen(PORT, () => {
+export default app;
+
+// Vercel imports the app; anywhere else, listen as before.
+if (!process.env.VERCEL) app.listen(PORT, () => {
   log("info", "Gmail MCP server started", {
     port: PORT,
     serverUrl: SERVER_URL,
-    mcpEndpoint: `${SERVER_URL}/mcp`,
+    mcpEndpoint: `${SERVER_URL}/mcp/<MCP_SECRET>`,
     setupPage: `${SERVER_URL}/setup`,
     healthCheck: `${SERVER_URL}/health`,
     accounts: tokenStore.size,
